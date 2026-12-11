@@ -1,0 +1,6 @@
+user publisher
+topic write classroom/classroom-vm/random_number
+
+user collector
+topic read classroom/+/random_number
+topic write classroom/setup-test/random_number

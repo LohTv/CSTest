@@ -1,0 +1,116 @@
+name: random-number
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.23
+    user: "1883:1883"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./mosquitto/config:/mosquitto/config:ro
+      - mqtt_data:/mosquitto/data
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run python3 prepare.py first}
+      MYSQL_DATABASE: random_data
+      MYSQL_USER: collector
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 prepare.py first}
+      TZ: UTC
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP -h 127.0.0.1 -u collector random_data -Nse "SELECT 1 FROM random_number LIMIT 1" >/dev/null 2>&1'
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  collector:
+    build: ./collector
+    restart: unless-stopped
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "1883"
+      MQTT_USER: collector
+      MQTT_PASSWORD: ${MQTT_COLLECTOR_PASSWORD:?Run python3 prepare.py first}
+      MQTT_TOPIC: classroom/+/random_number
+      DB_HOST: mysql
+      DB_NAME: random_data
+      DB_USER: collector
+      DB_PASSWORD: ${MYSQL_PASSWORD:?Run python3 prepare.py first}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+
+  # One-off password-file creation; run explicitly before starting Mosquitto.
+  auth-init:
+    profiles: [tools]
+    image: eclipse-mosquitto:2.0.23
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        chmod 755 /output
+        chmod 644 /output/mosquitto.conf /output/acl
+        mosquitto_passwd -b -c /output/passwords collector "$$MQTT_COLLECTOR_PASSWORD"
+        mosquitto_passwd -b /output/passwords publisher "$$MQTT_PUBLISHER_PASSWORD"
+        chown 1883:1883 /output/passwords
+        chmod 640 /output/passwords
+        echo 'MQTT password file created.'
+    environment:
+      MQTT_COLLECTOR_PASSWORD: ${MQTT_COLLECTOR_PASSWORD:?Run python3 prepare.py first}
+      MQTT_PUBLISHER_PASSWORD: ${MQTT_PUBLISHER_PASSWORD:?Run python3 prepare.py first}
+    volumes:
+      - ./mosquitto/config:/output
+
+  # Initiates outbound SSH from your Ubuntu VM to the classroom VM.
+  tunnel:
+    profiles: [remote]
+    build: ./tunnel
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./tunnel/id_ed25519:/keys/id_ed25519:ro
+      - ./tunnel/known_hosts:/keys/known_hosts:ro
+    command:
+      - ssh
+      - -NT
+      - -i
+      - /keys/id_ed25519
+      - -p
+      - ${CLASSROOM_SSH_PORT:-22}
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - BatchMode=yes
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - UserKnownHostsFile=/keys/known_hosts
+      - -o
+      - ExitOnForwardFailure=yes
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - ServerAliveInterval=30
+      - -o
+      - ServerAliveCountMax=3
+      - -R
+      - 127.0.0.1:${REMOTE_MQTT_PORT:-18830}:127.0.0.1:1883
+      - ${CLASSROOM_USER:-SET_USER}@${CLASSROOM_HOST:-SET_HOST}
+    depends_on:
+      mosquitto:
+        condition: service_started
+
+volumes:
+  mqtt_data:
+  mysql_data:
